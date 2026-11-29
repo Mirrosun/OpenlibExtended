@@ -1,0 +1,200 @@
+name: Build macOS Intel (x86_64)
+
+on:
+  push:
+    branches:
+      - macos-intel
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: "3.47.2"
+
+jobs:
+  build-macos-x64:
+    name: Build macOS Intel (x86_64)
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply macOS 13+ & entitlements fixes (idempotent)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1. macos/Podfile: target macOS 13.0 and enforce on all pods
+          podfile = Path("macos/Podfile")
+          txt = podfile.read_text()
+          txt = txt.replace("platform :osx, '10.14'", "platform :osx, '13.0'")
+          if "MACOSX_DEPLOYMENT_TARGET" not in txt:
+              old = "  installer.pods_project.targets.each do |target|\n    flutter_additional_macos_build_settings(target)\n  end"
+              new = (
+                  "  installer.pods_project.targets.each do |target|\n"
+                  "    flutter_additional_macos_build_settings(target)\n"
+                  "    target.build_configurations.each do |config|\n"
+                  "      config.build_settings['MACOSX_DEPLOYMENT_TARGET'] = '13.0'\n"
+                  "    end\n"
+                  "  end"
+              )
+              assert old in txt, "Unexpected macos/Podfile post_install block"
+              txt = txt.replace(old, new)
+          podfile.write_text(txt)
+
+          # 2. Remove stale Podfile.lock so all current plugins resolve cleanly
+          lock = Path("macos/Podfile.lock")
+          if lock.exists():
+              lock.unlink()
+
+          # 3. project.pbxproj: bump MACOSX_DEPLOYMENT_TARGET to 13.0
+          pbx = Path("macos/Runner.xcodeproj/project.pbxproj")
+          pbx.write_text(pbx.read_text().replace("MACOSX_DEPLOYMENT_TARGET = 10.14;", "MACOSX_DEPLOYMENT_TARGET = 13.0;"))
+
+          # 4. Entitlements: disable App Sandbox so custom book folders persist cleanly
+          Path("macos/Runner/Release.entitlements").write_text(
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n'
+              '<dict>\n'
+              '\t<key>com.apple.security.app-sandbox</key>\n'
+              '\t<false/>\n'
+              '\t<key>com.apple.security.network.client</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.files.user-selected.read-write</key>\n'
+              '\t<true/>\n'
+              '</dict>\n'
+              '</plist>\n'
+          )
+          Path("macos/Runner/DebugProfile.entitlements").write_text(
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n'
+              '<dict>\n'
+              '\t<key>com.apple.security.app-sandbox</key>\n'
+              '\t<false/>\n'
+              '\t<key>com.apple.security.cs.allow-jit</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.network.server</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.network.client</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.files.user-selected.read-write</key>\n'
+              '\t<true/>\n'
+              '</dict>\n'
+              '</plist>\n'
+          )
+
+          # 5. Info.plist: allow HTTP mirrors (ATS)
+          plist = Path("macos/Runner/Info.plist")
+          ptxt = plist.read_text()
+          if "NSAppTransportSecurity" not in ptxt:
+              ptxt = ptxt.replace(
+                  "\t<key>NSMainNibFile</key>",
+                  "\t<key>NSAppTransportSecurity</key>\n"
+                  "\t<dict>\n"
+                  "\t\t<key>NSAllowsArbitraryLoads</key>\n"
+                  "\t\t<true/>\n"
+                  "\t</dict>\n"
+                  "\t<key>NSMainNibFile</key>",
+              )
+              plist.write_text(ptxt)
+
+          # 6. AppDelegate.swift: secure restorable state on macOS 14/15
+          app_del = Path("macos/Runner/AppDelegate.swift")
+          atxt = app_del.read_text()
+          if "applicationSupportsSecureRestorableState" not in atxt:
+              atxt = atxt.replace(
+                  "  override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {\n    return true\n  }\n}",
+                  "  override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {\n    return true\n  }\n\n  override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {\n    return true\n  }\n}",
+              )
+              app_del.write_text(atxt)
+
+          print("All macOS fixes applied successfully.")
+          PY
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: "stable"
+          cache: true
+
+      - name: Enable macOS desktop & get dependencies
+        run: |
+          flutter config --enable-macos-desktop
+          flutter pub get
+
+      - name: Determine app version
+        id: ver
+        run: |
+          TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v1.8.2")
+          RAW="${TAG#v}"
+          NUMERIC="${RAW%%-*}"
+          echo "raw=$RAW" >> $GITHUB_OUTPUT
+          echo "numeric=$NUMERIC" >> $GITHUB_OUTPUT
+          echo "Building OpenlibExtended $RAW (CFBundleShortVersionString=$NUMERIC) for macOS x86_64"
+
+      - name: Build macOS Release (.app)
+        run: |
+          flutter build macos --release \
+            --build-name="${{ steps.ver.outputs.numeric }}" \
+            --build-number="${{ github.run_number }}"
+
+      - name: Verify architecture, frameworks & native assets
+        id: app
+        run: |
+          APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP" && test -d "$APP"
+          APP_NAME=$(basename "$APP")
+          EXEC_NAME=$(defaults read "$(pwd)/$APP/Contents/Info.plist" CFBundleExecutable)
+          echo "path=$APP" >> $GITHUB_OUTPUT
+          echo "name=$APP_NAME" >> $GITHUB_OUTPUT
+          echo "=== Found app: $APP (executable: $EXEC_NAME) ==="
+          file "$APP/Contents/MacOS/$EXEC_NAME"
+          lipo -info "$APP/Contents/MacOS/$EXEC_NAME"
+          echo "=== Embedded Frameworks ==="
+          ls -la "$APP/Contents/Frameworks"
+          echo "=== Native assets build dir (if any) ==="
+          find build/native_assets -maxdepth 4 2>/dev/null || true
+
+      - name: Verify or refresh ad-hoc signature
+        run: |
+          APP="${{ steps.app.outputs.path }}"
+          if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
+            echo "Refreshing ad-hoc signatures..."
+            find "$APP/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -exec codesign --force --sign - {} \;
+            find "$APP/Contents/Frameworks" -maxdepth 1 -name "*.framework" -exec codesign --force --sign - {} \;
+            codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$APP"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+          fi
+
+      - name: Package macOS app (.zip)
+        run: |
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent \
+            "${{ steps.app.outputs.path }}" \
+            "artifacts/OpenlibExtended-macos-x64.zip"
+          ls -lh artifacts/
+
+      - name: Upload macOS Intel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openlib-macos-x64
+          path: artifacts/OpenlibExtended-macos-x64.zip
+          retention-days: 30
+
+      - name: Publish to GitHub Release (for direct download)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: macos-intel-latest
+          name: "OpenlibExtended macOS Intel (x86_64)"
+          prerelease: true
+          files: artifacts/OpenlibExtended-macos-x64.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
